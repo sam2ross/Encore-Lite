@@ -31,13 +31,21 @@ with tempfile.TemporaryDirectory() as folder:
                     work / 'main.m', '-o', work / 'waits'], check=True)
     root = work / 'containers/Bundle/Application'
 
-    def app(name, minimum='18.0', code=program(1), identifier='com.example.app', **info):
+    def app(name, minimum='18.0', code=program(1), identifier='com.example.app', frameworks=None, **info):
         path = root / name / 'App.app'
         path.mkdir(parents=True)
         (path / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'App', 'CFBundleIdentifier': identifier, 'MinimumOSVersion': minimum, **info}))
         if code is not None:
             (path / 'App').write_bytes(code)
+        for rel, data in (frameworks or {}).items():
+            target = path / 'Frameworks' / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
         return path
+
+    def universal(slice_bytes):
+        offset = 4096
+        return struct.pack('>2I5I', 0xCAFEBABE, 1, 0x0100000C, 0, offset, len(slice_bytes), 12) + b'\0' * (offset - 28) + slice_bytes
 
     cases = {
         'encrypted, needs 18': (app('a'), 1), 'encrypted, needs 17': (app('b', '17.0'), 1),
@@ -57,6 +65,9 @@ with tempfile.TemporaryDirectory() as folder:
         'same binary minimum': (app('thin', '16.4', program(1, built=16, minor=3, patch=1)), 0),
         'bad minor': (app('bad', '16.bad'), 0),
         'Apple redownload': (app('connect', '17', identifier='com.apple.AppStoreConnect'), 0),
+        'older main, newer framework': (app('fwnew', '18.0', program(1, built=16), frameworks={'Helper.framework/Helper': program(0, built=18)}), 1),
+        'older main, older framework': (app('fwold', '18.0', program(1, built=16), frameworks={'Helper.framework/Helper': program(0, built=16)}), 0),
+        'older main, newer universal dylib': (app('fwfat', '18.0', program(1, built=16), frameworks={'libhelper.dylib': universal(program(0, built=18))}), 1),
     })
     state, marks = work / 'state.plist', work / 'marks'
     marks.mkdir()

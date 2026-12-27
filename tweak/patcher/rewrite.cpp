@@ -78,7 +78,7 @@ void setWeak(Bytes &d, const Import &e, bool weak) {
     else { uint32_t v = load<uint32_t>(d, e.entryOffset); store<uint32_t>(d, e.entryOffset, weak ? v | 1 << 8 : v & ~(1u << 8)); }
 }
 
-// Frameworks absent from iOS 16 whose every import is therefore missing.
+// Frameworks absent from iOS 16 whose every import is therefore missing when the host lacks them.
 const std::set<std::string> kUnmapped = {"libswiftObservation", "MarketplaceKit", "Symbols", "libswiftSynchronization",
                                          "libswift_errno", "libswift_stdio", "libswift_signal"};
 const std::set<std::string> kSplitOverlays = {"libswift_errno", "libswift_stdio", "libswift_signal"};
@@ -426,7 +426,7 @@ Bytes encore_rewrite_macho(Bytes original, const RewriteSettings &S, const Findi
     };
     auto missingHere = [&](const Import &e, const std::string &leaf, bool overlay) {
         const std::string &path = e.library, &n = e.name;
-        if (overlay || absentFramework(path) || kUnmapped.count(leaf) || known(found.missing, leaf, n) ||
+        if (overlay || absentFramework(path) || (kUnmapped.count(leaf) && !sys.listed(path)) || known(found.missing, leaf, n) ||
             unavailable(path, leaf, found, sys) || S.catalog.count(leaf + "\t" + n)) return true;
         return isSystem(path) && sys.listed(path) && !sys.has(path, n) &&
                !S.splitOverlaySymbols.count(n);

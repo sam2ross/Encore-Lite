@@ -1035,7 +1035,7 @@ static NSString *dayOf(NSDate *date) { return [date isKindOfClass:NSDate.class] 
         if (system17()) unlink(file.fileSystemRepresentation);          // its age counts
         NSString *error = system17() ? setSwitch(file, NO) : nil;
         [self.tableView reloadData];
-        if (!error) { [self openStore:app]; return; }
+        if (!error) { if (system17()) askForList(); [self openStore:app]; return; }
         UIAlertController *said = [UIAlertController alertControllerWithTitle:EL(@"error.setting") message:error preferredStyle:UIAlertControllerStyleAlert];
         [said addAction:[UIAlertAction actionWithTitle:EL(@"ok") style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:said animated:YES completion:nil];
@@ -1104,7 +1104,7 @@ static NSString *const kClear = @"logs";    // a request without an app
     [self pause];
     _timer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(refresh) userInfo:nil repeats:YES];
     _switch.on = reportsNewer(); [self showDecryptDay]; _updates.on = updatesByItself();
-    if (!_troubleshooting && !appList()) askForList();
+    if (!_troubleshooting && (system17() || !appList())) askForList();
     if (_switch.on && !_troubleshooting) [NewerVersions.shared load:NO];
     [self refresh];
 }
@@ -1355,7 +1355,7 @@ static NSString *const kClear = @"logs";    // a request without an app
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:app[@"name"] message:message preferredStyle:UIAlertControllerStyleActionSheet];
     if ([@[@"patched", @"outdated", @"runs"] containsObject:state])
         [sheet addAction:[UIAlertAction actionWithTitle:EL(@"apps.open") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { openApp(identifier); }]];
-    if ([@[@"waiting", @"restored", @"failed"] containsObject:state])
+    if ([@[@"waiting", @"restored", @"failed", @"runs"] containsObject:state])
         [sheet addAction:[UIAlertAction actionWithTitle:EL(@"apps.patch") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self ask:identifier to:@"adapt"]; }]];
     if ([state isEqual:@"patched"] && [app[@"libraries"] boolValue])         // not on rootful: all apps share the package's
         [sheet addAction:[UIAlertAction actionWithTitle:EL(@"apps.libraries") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self ask:identifier to:@"libraries"]; }]];

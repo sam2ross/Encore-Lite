@@ -219,6 +219,8 @@ def main():
     # What real apps name, and what iOS 18.6 has: the SDK's stubs leave many names out.
     wanted |= {l.split()[0] for l in (SHIMS / 'missing/wanted.txt').read_text().splitlines() if l.strip()}
     newer = REF.parent / '18.6/have.txt'
+    if not newer.exists():
+        print('WARNING: %s is missing; symbols absent from SDK stubs may be left out (docs/IOS17.md)' % newer, file=sys.stderr)
     exists18 = set(newer.read_text().split('\n')) if newer.exists() else set()
     def source(s):
         if s not in DEDUPED and s not in EDITS: return SHIMS / s
@@ -390,7 +392,8 @@ def main():
         for s in tables: provided[s] = 'tables'
     print('witness tables filled at load', len(tables))
     alias.update(REPLACED)
-    have = sorted(s for s in provided if (s in wanted or s in sdk or s in exists18) and s not in have17)
+    compat_objc = {s for s, n in provided.items() if n.startswith('../tweak/ios17/compat/') and (s.startswith('_OBJC_CLASS_$_') or s.startswith('_OBJC_METACLASS_$_')) and not s.split('_$_', 1)[1].startswith('Encore')}
+    have = sorted(s for s in provided if (s in wanted or s in sdk or s in exists18 or s in compat_objc) and s not in have17)
     # A salvaged group that gives nothing the system lacks is not linked.
     idle = {g[0] for g in SALVAGED} - {provided[s] for s in have}
     use = set(objects) - idle

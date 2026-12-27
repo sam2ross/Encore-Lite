@@ -353,7 +353,7 @@ static RewriteSettings settingsFrom(NSString *data, NSString *compatLibrary) {
 static NSString *adapterOf(const RewriteSettings &s) {
     CC_SHA256_CTX c; CC_SHA256_Init(&c);
     auto add = [&](const std::string &t) { CC_SHA256_Update(&c, t.c_str(), (CC_LONG)t.size() + 1); };
-    add(kEmbeds ? "13" : "12");               // the rules in rewrite.cpp: count up when they change
+    add(kSystem17 ? "14" : kEmbeds ? "13" : "12");               // the rules in rewrite.cpp: count up when they change
     for (auto *names : {&s.compatExports, &s.forced, &s.splitOverlaySymbols, &s.catalog}) {
         for (auto &n : std::set<std::string>(names->begin(), names->end())) add(n);
         add("");
@@ -581,6 +581,7 @@ static bool marked(NSString *identifier, NSString *path) {
 }
 
 static Condition conditionOf(const App &a, uint32_t *built = nullptr);
+static uint32_t frameworksBuilt(NSString *app);
 static std::vector<App> installedApps() {
     const uint32_t host = ELHostVersion();
     std::vector<App> out; NSFileManager *fm = NSFileManager.defaultManager;
@@ -600,10 +601,11 @@ static std::vector<App> installedApps() {
             a.waits = a.identifier.length && marked(a.identifier, path);
             a.decrypted = a.waits || ([record[@"decrypted"] boolValue] && [path isEqual:record[@"path"]] && [a.version isEqual:record[@"version"]]);
             // Info.plist may ask for more than the program does: the App Store thins apps for the iOS that the phone reports and puts
-            // that there. Such an app runs here as it is. One that was patched although it does is still looked after.
+            // that there. Such an app runs here as it is (unless an embedded framework requires newer). One that was patched is still looked after.
             uint32_t built = 0;
             if (a.needsNewer && a.major < 26) {
                 const Condition condition = conditionOf(a, &built);
+                if (condition != Patched && built && built <= host) built = std::max(built, frameworksBuilt(a.path));
                 if (condition != Patched && built && built <= host) { a.needsNewer = false; a.fits = true; }
                 if (a.needsNewer && !a.decrypted && condition == Foreign) a.decrypted = a.outside = true;
             }
@@ -612,6 +614,55 @@ static std::vector<App> installedApps() {
     }
     std::sort(out.begin(), out.end(), [](const App &a, const App &b) { return [a.name caseInsensitiveCompare:b.name] == NSOrderedAscending; });
     return out;
+}
+// The iOS a Mach-O (thin arm64 or universal arm64 slice) was built for, as 0x00MMmmpp, or 0. Keep in sync with launch/Waiting.h.
+static uint32_t binaryBuilt(NSString *path) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint32_t header[8] = {0}; off_t base = 0;
+    bool ok = pread(fd, header, 32, 0) == 32;
+    if (ok && ntohl(header[0]) == 0xCAFEBABE) {
+        const uint32_t n = std::min(ntohl(header[1]), 16u);
+        uint32_t arch[16 * 5];
+        ok = n && pread(fd, arch, n * 20, 8) == (ssize_t)(n * 20);
+        if (ok) {
+            for (uint32_t i = 0; i < n; i++) {
+                if (ntohl(arch[i * 5]) == 0x0100000c && (ntohl(arch[i * 5 + 1]) & 0xffffff) != 2 /* arm64e */) {
+                    base = ntohl(arch[i * 5 + 2]);
+                    break;
+                }
+            }
+            ok = base && pread(fd, header, 32, base) == 32;
+        }
+    }
+    Bytes d;
+    ok = ok && header[0] == 0xFEEDFACF && header[5] < (16 << 20);
+    if (ok) { d.resize(header[5]); ok = pread(fd, d.data(), d.size(), base + 32) == (ssize_t)d.size(); }
+    close(fd);
+    if (!ok) return 0;
+    uint32_t built = 0;
+    for (size_t at = 0, i = 0; i < header[4] && at + 8 <= d.size(); i++) {
+        uint32_t cmd = 0, size = 0; memcpy(&cmd, d.data() + at, 4); memcpy(&size, d.data() + at + 4, 4);
+        if (size < 8 || size > d.size() - at) return 0;
+        if (cmd == 0x32 && size >= 24) memcpy(&built, d.data() + at + 12, 4);       // LC_BUILD_VERSION
+        if (cmd == 0x25 && size >= 16) memcpy(&built, d.data() + at + 8, 4);        // LC_VERSION_MIN_IPHONEOS
+        at += size;
+    }
+    return built;
+}
+static uint32_t frameworksBuilt(NSString *app) {
+    NSString *dir = [app stringByAppendingPathComponent:@"Frameworks"];
+    uint32_t highest = 0;
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) @autoreleasepool {
+        if ([name isEqual:@"encore-lite"] || [name isEqual:@"e"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        if ([name.pathExtension isEqual:@"framework"]) {
+            NSString *exec = text(infoOf(path)[@"CFBundleExecutable"]);
+            path = [path stringByAppendingPathComponent:exec.length ? exec : name.stringByDeletingPathExtension];
+        } else if (![name.pathExtension isEqual:@"dylib"]) continue;
+        highest = std::max(highest, binaryBuilt(path));
+    }
+    return highest;
 }
 // Reads the load commands only: this runs for every newer app each time something is installed.
 // `built`: the iOS the program was built for, as 0x00MMmmpp, if it says.
@@ -624,17 +675,21 @@ static Condition conditionOf(const App &a, uint32_t *built) {
     close(fd);
     if (!ok) return Unreadable;
     bool patched = false, encrypted = false;
-    for (size_t at = 0, i = 0; i < header[4] && at + 24 <= d.size(); i++) {
-        uint32_t c[6]; memcpy(c, d.data() + at, 24);
-        if (c[1] < 8 || at + c[1] > d.size()) return Unreadable;
-        if (c[0] == 0x2c && c[4]) encrypted = true;         // LC_ENCRYPTION_INFO_64, cryptid
-        if (built && (c[0] == 0x32 || c[0] == 0x25)) *built = c[0] == 0x32 ? c[3] : c[2];    // LC_BUILD_VERSION, LC_VERSION_MIN_IPHONEOS
-        if (c[0] == 0xc && c[2] < c[1]) {
-            const char *name = (const char *)d.data() + at + c[2]; std::string library(name, strnlen(name, c[1] - c[2]));
-            patched |= !library.compare(0, 15, "/usr/lib/Encore") || library.find("/encore-lite/EncoreApps16.dylib") != std::string::npos
-                || library.find("/e/EncoreApps16.dylib") != std::string::npos;
+    for (size_t at = 0, i = 0; i < header[4] && at + 8 <= d.size(); i++) {
+        uint32_t cmd = 0, size = 0; memcpy(&cmd, d.data() + at, 4); memcpy(&size, d.data() + at + 4, 4);
+        if (size < 8 || size > d.size() - at) return Unreadable;
+        if (cmd == 0x2c && size >= 24) { uint32_t cryptid = 0; memcpy(&cryptid, d.data() + at + 16, 4); if (cryptid) encrypted = true; }   // LC_ENCRYPTION_INFO_64
+        if (built && cmd == 0x32 && size >= 24) memcpy(built, d.data() + at + 12, 4);       // LC_BUILD_VERSION
+        if (built && cmd == 0x25 && size >= 16) memcpy(built, d.data() + at + 8, 4);        // LC_VERSION_MIN_IPHONEOS
+        if (cmd == 0xc && size >= 24) {
+            uint32_t off = 0; memcpy(&off, d.data() + at + 8, 4);
+            if (off < size) {
+                const char *name = (const char *)d.data() + at + off; std::string library(name, strnlen(name, size - off));
+                patched |= !library.compare(0, 15, "/usr/lib/Encore") || library.find("/encore-lite/EncoreApps16.dylib") != std::string::npos
+                    || library.find("/e/EncoreApps16.dylib") != std::string::npos;
+            }
         }
-        at += c[1];
+        at += size;
     }
     if (encrypted || a.waits || (a.outside && !patched)) return Store;
     return patched || a.decrypted ? Patched : Foreign;                     // Foreign: decrypted by something else, or on another library
@@ -878,15 +933,16 @@ static NSArray<NSString *> *storeLibraries(const App &a, NSSet<NSString *> *chan
 }
 
 // `settle`: accept libraries that could not be decrypted. The app may not need them at launch.
+// `force`: rewrite even when the app's binary minimum fits this iOS (when Info.plist asks for a newer one).
 static bool outdated(const App &a, NSDictionary *record);
-static void patchApp(const App &a, bool settle = false) {
+static void patchApp(const App &a, bool settle = false, bool force = false) {
     if (a.waits && encore_is_encrypted(readFile([a.path stringByAppendingPathComponent:a.executable]))) {    // the App Store's after all
         unlink(waitingMark(a.identifier).fileSystemRepresentation);
         App plain = a; plain.decrypted = plain.waits = false;
-        if (a.needsNewer) patchApp(plain, settle);
+        if (a.needsNewer || (force && a.fits)) patchApp(plain, settle, force);
         return;
     }
-    const bool signOnly = !a.needsNewer;
+    const bool signOnly = !a.needsNewer && !(force && a.fits);
     if (signOnly && !a.decrypted) fail(@"%@ supports %@ already", a.name, kSystemName);
     // One from decrypt.day has nothing to decrypt: it is rewritten like the others.
     if (a.major >= 26 && !a.decrypted) fail(@"%@ needs iOS %@: %@ cannot open its encryption", a.name, a.minimum, kSystemName);
@@ -1365,22 +1421,56 @@ static NSString *separately(const App &a, NSString *what) {
     if (status == 128 + SIGKILL) fail(@"%@", kStopped);
     fail(@"encore-patch ended unexpectedly (%d)", status);
 }
-static void separately(const App &a, bool update, bool settle) { separately(a, update ? @"update" : settle ? @"settle" : @"patch"); }
+static void separately(const App &a, bool update, bool settle, bool force = false) {
+    separately(a, update ? @"update" : force ? (settle ? @"force-settle" : @"force") : settle ? @"settle" : @"patch");
+}
 static int one(NSString *identifier, NSString *what, NSString *reason) {
     try {
         App a = findApp(identifier);
         if ([what isEqual:@"export"]) { if (![exportApp(a) writeToFile:reason atomically:YES encoding:NSUTF8StringEncoding error:nil]) fail(@"cannot write %@", reason); }
         else if ([what isEqual:@"update"] && kSystem17) {
             // From its App Store files: a patched one no longer says what the names were that nothing had (encore_async_stub), so what a
-            // newer library has for them would not be found.
+            // newer library has for them would not be found. Keep the previous patch so a failed update leaves the app working.
             NSDictionary *record = recordOf(identifier);
             if (!record || record[@"discarded"]) fail(@"the App Store files of %@ were deleted: get it from the App Store again", a.name);
             settingsFrom(kData, kCompat);               // throws before anything is changed
-            stopApp(a); putBack(a, record);
-            patchApp(findApp(identifier));
+            NSString *backup = [NSString stringWithFormat:@"%@/encore-patch-prev-%d", kWork, getpid()];
+            NSString *prevFiles = [backup stringByAppendingPathComponent:@"files"], *prevRecord = [backup stringByAppendingPathComponent:@"record"];
+            remove(backup); makeFolder(prevFiles); chmod(backup.fileSystemRepresentation, 0700);
+            try {
+                for (NSString *rel in record[@"files"]) @autoreleasepool {
+                    if (isEmbedded(rel)) continue;
+                    NSString *to = [prevFiles stringByAppendingPathComponent:rel]; makeFolder(to.stringByDeletingLastPathComponent);
+                    if (copyfile([a.path stringByAppendingPathComponent:rel].fileSystemRepresentation, to.fileSystemRepresentation, nullptr, COPYFILE_ALL | COPYFILE_CLONE))
+                        fail(@"cannot keep %@: %s", rel, strerror(errno));
+                }
+                if (copyfile(recordFolder(identifier).fileSystemRepresentation, prevRecord.fileSystemRepresentation, nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE))
+                    fail(@"cannot keep the record: %s", strerror(errno));
+                stopApp(a); putBack(a, record);
+                try {
+                    App original = findApp(identifier);
+                    patchApp(original, false, original.fits && !original.decrypted);
+                } catch (...) {
+                    try {
+                        stopApp(a);
+                        if ([record[@"trustMarker"] boolValue]) makeTrustMarker(a);
+                        if ([record[@"embedded"] count]) try { embed(a, record[@"embedded"]); } catch (...) {}
+                        for (NSString *rel in record[@"files"]) @autoreleasepool {
+                            if (isEmbedded(rel)) continue;
+                            NSString *from = [prevFiles stringByAppendingPathComponent:rel], *to = [a.path stringByAppendingPathComponent:rel]; struct stat st;
+                            if (stat(from.fileSystemRepresentation, &st)) continue;
+                            Bytes b = readFile(from); writeFile(to, b.data(), b.size(), &st);
+                        }
+                        remove(recordFolder(identifier));
+                        copyfile(prevRecord.fileSystemRepresentation, recordFolder(identifier).fileSystemRepresentation, nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE);
+                    } catch (...) {}
+                    throw;
+                }
+            } catch (...) { remove(backup); throw; }
+            remove(backup);
         }
         else if ([what isEqual:@"update"]) updateApp(a, recordOf(identifier), settingsFrom(kData, kCompat));
-        else patchApp(a, [what isEqual:@"settle"]);
+        else patchApp(a, [what isEqual:@"settle"] || [what isEqual:@"force-settle"], [what isEqual:@"force"] || [what isEqual:@"force-settle"]);
         return 0;
     } catch (const std::exception &e) {
         [@(e.what()) writeToFile:reason atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -1502,7 +1592,7 @@ static NSString *serve(NSString *identifier, NSString *action) {
     const bool again = [failures[identifier][@"build"] isEqual:buildOf(a)];
     try {
         if (update) undoHalfSigned(a);
-        separately(a, update && conditionOf(a) == Patched, again);
+        separately(a, update && conditionOf(a) == Patched, again, a.fits && !a.decrypted);
         [failures removeObjectForKey:identifier];
         if (update) notify(identifier, [NSString stringWithFormat:ELText(@"%@ is updated", @"“%@”已更新"), a.name],
                            ELText(@"Its patch is up to date.", @"补丁已更新至最新版本。"));
@@ -1584,18 +1674,39 @@ static void noteVersions() {
     if (![all isEqual:old]) tell(file, all);
 }
 // What is in the folders of the apps: an app can also arrive in a folder that is there already, which kApps itself does not tell.
-// `arriving`: one of them, not older than half an hour, has an app without its program.
-static std::map<std::string, std::pair<time_t, long>> appFolders(bool &arriving) {
-    std::map<std::string, std::pair<time_t, long>> out; arriving = false; NSFileManager *fm = NSFileManager.defaultManager;
+// `arriving`: a recent folder has no app or no program yet, or an update was just started in the control app.
+typedef std::map<std::string, std::pair<time_t, long>> Folders;
+static Folders appFolders(bool &arriving) {
+    Folders out; arriving = false; NSFileManager *fm = NSFileManager.defaultManager;
+    const time_t now = time(nullptr);
     for (NSString *uuid in [fm contentsOfDirectoryAtPath:kApps error:nil]) @autoreleasepool {
         NSString *folder = [kApps stringByAppendingPathComponent:uuid]; struct stat st;
         if (stat(folder.fileSystemRepresentation, &st)) continue;
         out[uuid.UTF8String] = {st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec};
-        if (time(nullptr) - st.st_mtime > 1800) continue;
+        const bool recent = now - st.st_mtime <= 1800;
+        bool hasApp = false;
         for (NSString *n in [fm contentsOfDirectoryAtPath:folder error:nil]) {
             if (![n.pathExtension isEqual:@"app"]) continue;
-            NSString *path = [folder stringByAppendingPathComponent:n], *program = text(infoOf(path)[@"CFBundleExecutable"]);
-            if (!program.length || access([path stringByAppendingPathComponent:program].fileSystemRepresentation, F_OK)) arriving = true;
+            hasApp = true;
+            NSString *path = [folder stringByAppendingPathComponent:n]; struct stat appSt;
+            if (!stat(path.fileSystemRepresentation, &appSt))
+                out[std::string(uuid.UTF8String) + "/" + n.UTF8String] = {appSt.st_mtimespec.tv_sec, appSt.st_mtimespec.tv_nsec};
+            if (!recent) continue;
+            NSString *program = text(infoOf(path)[@"CFBundleExecutable"]);
+            if (!program.length || access([path stringByAppendingPathComponent:program].fileSystemRepresentation, F_OK)) {
+                arriving = true;
+                out[std::string(uuid.UTF8String) + "/" + n.UTF8String + "/!"] = {0, 0};
+            }
+        }
+        if (recent && !hasApp) arriving = true;
+    }
+    if (!arriving) {
+        for (NSString *name in [fm contentsOfDirectoryAtPath:kWork error:nil]) {
+            if (![name hasPrefix:@"encore-update."]) continue;
+            struct stat st;
+            if (!lstat([kWork stringByAppendingPathComponent:name].fileSystemRepresentation, &st) && S_ISREG(st.st_mode) && now - st.st_mtime < 900) {
+                arriving = true; break;
+            }
         }
     }
     return out;
@@ -1696,14 +1807,13 @@ public:
     NewApps() : thread([this] { watch(); }) {}
     ~NewApps() { stop = true; thread.join(); }
 };
-typedef std::map<std::string, std::pair<time_t, long>> Folders;
 // On iOS 17 the files of a new app can follow long after its folder, or come in a folder that is there already, and launchd does not start this
 // again for them. Waits for such an app, but not forever. Says whether something changed since `before`, which the last pass may have missed.
 static bool moreArrives(const Folders &before) {
-    static const time_t start = time(nullptr); bool arriving;
+    const time_t start = time(nullptr); bool arriving;
     while (appFolders(arriving) == before) @autoreleasepool {
         if (!arriving || requests().count || time(nullptr) - start > 900) return requests().count;
-        usleep(500000);
+        sleep(1);
     }
     return true;
 }
@@ -1715,8 +1825,8 @@ static int automatic() {
     publishNow();
     // launchd forgets what changes while this runs. So look once more after the last pass, which may end with a notification.
     for (;;) {
-        struct timespec seen; bool manual, arriving; const Folders folders = kSystem17 ? appFolders(arriving) : Folders();
-        { NewApps watcher; do { seen = appsChanged(); manual = manualUpdates(); } while (automaticPass()); }
+        struct timespec seen; bool manual, arriving; Folders folders;
+        { NewApps watcher; do { seen = appsChanged(); manual = manualUpdates(); if (kSystem17) folders = appFolders(arriving); } while (automaticPass()); }
         const struct timespec now = appsChanged();
         if (requests().count || manual != manualUpdates() || now.tv_sec != seen.tv_sec || now.tv_nsec != seen.tv_nsec) continue;
         if (!kSystem17 || !moreArrives(folders)) return 0;
@@ -1790,17 +1900,17 @@ int main(int argc, char **argv) {
             if (!ELSystem() && ![command hasPrefix:@"restore"]) fail(@"Encore Lite does not support this version of iOS");
             if ([command isEqual:@"list"]) {
                 for (auto &a : installedApps()) {
-                    if (!a.needsNewer) continue;
+                    if (!a.needsNewer && !(kSystem17 && a.fits && !a.decrypted)) continue;
                     Condition c = conditionOf(a);
                     printf("%-28s %-38s iOS %-6s %s\n", a.name.UTF8String, a.identifier.UTF8String, a.minimum.UTF8String,
-                        a.major >= 26 && !a.decrypted ? "cannot run" : c == Store ? "not patched" : c == Patched ? (recordOf(a.identifier) ? "patched" : "patched elsewhere") : "changed by something else");
+                        a.fits && !a.decrypted ? "runs without patching" : a.major >= 26 && !a.decrypted ? "cannot run" : c == Store ? "not patched" : c == Patched ? (recordOf(a.identifier) ? "patched" : "patched elsewhere") : "changed by something else");
                 }
                 return 0;
             }
             if ([command isEqual:@"notify"] && argc == 5) return postNotification(args[2], args[3], args[4]);
             if ([command isEqual:@"probe"] && argc == 3) return probe(args[2]);
             if ([command isEqual:@"needs"] && argc <= 3) return needs(argc == 3 ? args[2] : nil);
-            if ([command isEqual:@"patch"] && argc == 3) { int l = lockState(); setSkipped(args[2], false); patchApp(findApp(args[2])); publishNow(); close(l); return 0; }
+            if ([command isEqual:@"patch"] && argc == 3) { int l = lockState(); setSkipped(args[2], false); App a = findApp(args[2]); patchApp(a, false, a.fits && !a.decrypted); publishNow(); close(l); return 0; }
             if ([command isEqual:@"export"] && argc == 3) { int l = lockState(); NSString *ipa = exportApp(findApp(args[2])); close(l); puts(ipa.UTF8String); return 0; }
             if ([command isEqual:@"restore"] && argc == 3) { int l = lockState(); restoreApp(args[2]); setSkipped(args[2], true); close(l); return 0; }
             if ([command isEqual:@"restore-all"] && argc == 2) { int l = lockState(), r = restoreAll(); close(l); return r; }

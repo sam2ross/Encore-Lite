@@ -58,6 +58,12 @@ static void explain(NSString *header, NSString *message, NSString *app) {
     });
 }
 
+static void wakePatcher(void) {
+    const char *file = "/private/var/tmp/encore-choices/.list";
+    int fd = open(file, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd >= 0) { close(fd); unlink(file); }
+}
+
 static BOOL held(id application) {
     NSURL *url = get(application, "bundleURL");
     if (![url isKindOfClass:NSURL.class]) return NO;
@@ -66,9 +72,12 @@ static BOOL held(id application) {
     if (!waits && !failure) return NO;
     NSString *name = get(application, "displayName");
     if (![name isKindOfClass:NSString.class] || !name.length) name = url.lastPathComponent.stringByDeletingPathExtension;
-    if (waits) explain([NSString stringWithFormat:ELText(@"“%@” Is Not Ready Yet", @"“%@”尚未准备就绪"), name],
-                       [NSString stringWithFormat:ELText(@"Encore Lite is still adapting it for iOS %d. This usually takes about a minute. Try again shortly.",
-                              @"Encore Lite 正在为此 App 适配 iOS %d。通常需要约一分钟，请稍后再试。"), ELSystem()], url.path);
+    if (waits) {
+        wakePatcher();
+        explain([NSString stringWithFormat:ELText(@"“%@” Is Not Ready Yet", @"“%@”尚未准备就绪"), name],
+                [NSString stringWithFormat:ELText(@"Encore Lite is still adapting it for iOS %d. This usually takes about a minute. Try again shortly.",
+                       @"Encore Lite 正在为此 App 适配 iOS %d。通常需要约一分钟，请稍后再试。"), ELSystem()], url.path);
+    }
     // It opens all the same, and most likely closes at once: say why.
     else explain([NSString stringWithFormat:ELText(@"“%@” Could Not Be Adapted", @"“%@”适配失败"), name],
                  [NSString stringWithFormat:ELText(@"It will probably close right away. Keep the phone unlocked: Encore Lite tries again within half an hour. "
