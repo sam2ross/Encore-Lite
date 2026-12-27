@@ -1,0 +1,185 @@
+name: Build iOS 17.3 Rootless Deb
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix-ios173]
+
+jobs:
+  build-deb:
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          uname -a
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Install dependencies (ldid, ipsw, numpy)
+        run: |
+          brew install ldid blacktop/tap/ipsw
+          ldid -h || true
+          ipsw version
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --upgrade pip numpy
+
+      - name: Fetch Swift 6.4.2 sources
+        run: bash scripts/modern/swiftrt/fetch_sources.sh
+
+      - name: Extract iOS 17.3.1 & 18.6 dyld shared caches and build reference lists
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cache-17.3 /tmp/cache-18.6
+          ipsw extract --dyld --dyld-arch arm64e --remote -o /tmp/cache-17.3 \
+            https://updates.cdn-apple.com/2024WinterFCS/fullrestores/052-41142/8E292C0F-B0AF-44A1-84C4-920F738364C1/iPhone15,4_17.3.1_21D61_Restore.ipsw
+          CACHE_173=$(dirname "$(find /tmp/cache-17.3 -name 'dyld_shared_cache_arm64e' | head -n 1)")
+          echo "17.3 cache dir: $CACHE_173"
+          /tmp/venv/bin/python3 tweak/ios17/reference.py 17.3 "$CACHE_173"
+          rm -rf /tmp/cache-17.3
+
+          ipsw extract --dyld --dyld-arch arm64e --remote -o /tmp/cache-18.6 \
+            https://updates.cdn-apple.com/2025SummerFCS/fullrestores/082-99422/6911F7BA-4B02-4F56-8DDD-1228B8C8A427/iPhone15,4_18.6_22G86_Restore.ipsw
+          CACHE_186=$(dirname "$(find /tmp/cache-18.6 -name 'dyld_shared_cache_arm64e' | head -n 1)")
+          echo "18.6 cache dir: $CACHE_186"
+          /tmp/venv/bin/python3 tweak/ios17/reference.py 18.6 "$CACHE_186"
+          rm -rf /tmp/cache-18.6
+
+      - name: Build iOS 17.3 compatibility library
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python3 tweak/ios17/build_compat.py 17.3
+          ls -lh build/ios17/ref/17.3/compat/
+          ls -lh build/ios17/ref/17.3/compat/data/
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python3 tweak/tests/localization.py
+          /tmp/venv/bin/python3 tweak/tests/waiting.py
+          /tmp/venv/bin/python3 tweak/tests/firmware.py
+
+      - name: Build EncoreLite app, widget-memory, and iphoneos-arm64 deb
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python3 scripts/build_widget_memory.py
+          bash tweak/app/build_app.sh
+
+          /tmp/venv/bin/python3 - <<'PY'
+          import io, sys, tarfile, urllib.request
+          from pathlib import Path
+
+          root = Path('.').resolve()
+          url = 'https://repo.px86.dev/debs/dev.px86.encore-lite_0.4.14_iphoneos-arm64.deb'
+          print('Downloading iOS 16 base components from', url)
+          deb = urllib.request.urlopen(url, timeout=120).read()
+
+          mapping = {
+              'var/jb/usr/lib/encore-lite/EncoreApps16.dylib': root / 'build/mobile/EncoreApps16.dylib',
+              'var/jb/usr/lib/encore-lite/libswiftObservation.dylib': root / 'build/observation/libswiftObservation.dylib',
+              'var/jb/usr/lib/encore-lite/libswiftSynchronization.dylib': root / 'build/synchronization/libswiftSynchronization.dylib',
+              'var/jb/usr/lib/encore-lite/libswift_errno.dylib': root / 'build/swift-darwin/libswift_errno.dylib',
+              'var/jb/usr/lib/encore-lite/libswift_stdio.dylib': root / 'build/swift-darwin/libswift_stdio.dylib',
+              'var/jb/usr/lib/encore-lite/libswift_signal.dylib': root / 'build/swift-signal/libswift_signal.dylib',
+              'var/jb/usr/lib/encore-lite/ImagePlayground': root / 'build/image-playground/ImagePlayground',
+              'var/jb/usr/lib/encore-lite/ContactProvider': root / 'build/contacts/ContactProvider',
+              'var/jb/usr/libexec/encore-lite/decrypt': root / 'build/decrypt/ipadecrypt-helper-arm64',
+              'var/jb/Library/MobileSubstrate/DynamicLibraries/EncoreUIKit16.dylib': root / 'build/uikit/EncoreUIKit16.dylib',
+              'var/jb/usr/share/encore-lite/catalog.tsv': root / 'build/tweak/data/catalog.tsv',
+              'var/jb/usr/share/encore-lite/forced.txt': root / 'build/tweak/data/forced.txt',
+              'var/jb/usr/share/encore-lite/split-overlays.txt': root / 'build/tweak/data/split-overlays.txt',
+          }
+
+          at = 8
+          found = set()
+          while at < len(deb):
+              name = deb[at:at + 16].decode().strip().rstrip('/')
+              size = int(deb[at + 48:at + 58])
+              if name.startswith('data.tar'):
+                  with tarfile.open(fileobj=io.BytesIO(deb[at + 60:at + 60 + size])) as tar:
+                      for member in tar:
+                          rel = member.name.lstrip('./')
+                          if rel in mapping:
+                              dst = mapping[rel]
+                              dst.parent.mkdir(parents=True, exist_ok=True)
+                              dst.write_bytes(tar.extractfile(member).read())
+                              if member.mode & 0o111:
+                                  dst.chmod(0o755)
+                              found.add(rel)
+              at += 60 + size + (size % 2)
+
+          missing = set(mapping) - found
+          assert not missing, f'Missing base files from 0.4.14 deb: {missing}'
+          print(f'Extracted {len(found)} base files from 0.4.14 deb')
+
+          sys.path.insert(0, str(root / 'tweak'))
+          import build
+
+          # Build rootless (iphoneos-arm64) package with freshly compiled 17.3 compat library
+          build.SYSTEMS17 = ('17.3',)
+          arch = 'iphoneos-arm64'
+          number, jb_root, _embeds, _system = build.JAILBREAKS[arch]
+          data = root / 'build/tweak/data'
+
+          patcher = build.device(
+              build.PATCHER, arch + '/encore-patch', '-std=c++17',
+              '-DENCORE_JAILBREAK=%d' % number,
+              entitlements=build.HERE / 'patcher/entitlements.plist',
+          )
+          installer = build.device(
+              [build.HERE / 'installer/EncoreInstaller.m'], arch + '/EncoreInstaller.dylib',
+              '-dynamiclib', '-install_name', '%s/%sEncoreInstaller.dylib' % (jb_root, build.TWEAKS),
+              architectures=('arm64', 'arm64e'),
+          )
+          launch = build.device(
+              [build.HERE / 'launch/EncoreLaunch.m'], arch + '/EncoreLaunch.dylib',
+              '-dynamiclib', '-install_name', '%s/%sEncoreLaunch.dylib' % (jb_root, build.TWEAKS),
+              architectures=('arm64', 'arm64e'),
+          )
+          cellular = build.device(
+              [build.HERE / 'cellular/EncoreCellular.m'], arch + '/EncoreCellular.dylib',
+              '-dynamiclib', '-install_name', '%s/%sEncoreCellular.dylib' % (jb_root, build.TWEAKS),
+              architectures=('arm64', 'arm64e'),
+          )
+          store = build.device(
+              [build.HERE / 'store/EncoreStore.m'], arch + '/EncoreStore.dylib',
+              '-dynamiclib', '-install_name', '%s/%sEncoreStore.dylib' % (jb_root, build.TWEAKS),
+              *build.UIKIT, '-framework', 'QuartzCore',
+              architectures=('arm64', 'arm64e'),
+          )
+
+          # Stamp 0.5.0.1 so Sileo/dpkg cleanly upgrades over 0.5.0
+          control_path = build.HERE / 'package/control'
+          orig_control = control_path.read_text()
+          try:
+              control_path.write_text(orig_control.replace('Version: 0.5.0\n', 'Version: 0.5.0.1\n', 1))
+              files = build.components(build.JAILBREAKS[arch], patcher, installer, launch, store, cellular, data)
+              out = build.package(arch, files)
+              print(f'Built {out}: {len(files)} files, {out.stat().st_size / 1e6:.1f} MB')
+          finally:
+              control_path.write_text(orig_control)
+          PY
+
+      - name: Verify built .deb contents
+        run: |
+          set -euo pipefail
+          DEB=$(ls build/tweak/dev.px86.encore-lite_*_iphoneos-arm64.deb)
+          ls -lh "$DEB"
+          mkdir -p /tmp/verify
+          ar -p "$DEB" control.tar.xz | tar -xJf - -C /tmp/verify
+          cat /tmp/verify/control
+          ar -p "$DEB" data.tar.xz | tar -tJf - | grep -E "17\.3|dev\.encore\.patch|EncoreLaunch|encore-patch|EncoreLite$"
+          ar -p "$DEB" data.tar.xz | tar -xJf - -C /tmp/verify ./var/jb/Library/LaunchDaemons/dev.encore.patch.plist ./var/jb/usr/bin/encore-patch ./var/jb/Library/MobileSubstrate/DynamicLibraries/EncoreLaunch.dylib
+          plutil -p /tmp/verify/var/jb/Library/LaunchDaemons/dev.encore.patch.plist
+          file /tmp/verify/var/jb/usr/bin/encore-patch /tmp/verify/var/jb/Library/MobileSubstrate/DynamicLibraries/EncoreLaunch.dylib
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: encore-lite-ios173-deb
+          path: build/tweak/dev.px86.encore-lite_*_iphoneos-arm64.deb
+          if-no-files-found: error
